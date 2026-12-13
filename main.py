@@ -3039,6 +3039,8 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
     import traceback
     if isinstance(error, app_commands.MissingPermissions):
         msg = "❌ Samo admini mogu koristiti ovu komandu."
+    elif isinstance(error, app_commands.CheckFailure):
+        return   # poruku je već poslala provjera (npr. komanda u DM-u)
     elif isinstance(error, app_commands.CommandNotFound):
         # Komanda je ostala registrirana na Discordu iz stare verzije bota, a u kodu više ne postoji.
         gname = interaction.guild.name if interaction.guild else 'DM'
@@ -5782,15 +5784,55 @@ async def sfere_kraj(interaction: discord.Interaction):
 @bot.command(name="sync")
 @commands.has_permissions(administrator=True)
 async def manual_sync(ctx):
-    """Ručno sinkronizira slash komande na ovaj server."""
+    """Ručno registrira slash komande (globalno — rade na svim serverima)."""
+    global _COMMANDS_SYNCED
     await ctx.send("⏳ Sinkroniziram slash komande...")
     try:
-        bot.tree.copy_global_to(guild=ctx.guild)
-        synced = await bot.tree.sync(guild=ctx.guild)
-        await ctx.send(f"✅ Sinkronizirano **{len(synced)}** slash komandi na ovaj server!\n"
-                       f"Komande: {', '.join(f'`/{c.name}`' for c in synced[:20])}")
+        synced = await bot.tree.sync()
+        _COMMANDS_SYNCED = True
+        SYNC_STATUS['global'] = f"OK — {len(synced)} komandi (ručno)"
+        try:
+            bot.tree.clear_commands(guild=ctx.guild)
+            await bot.tree.sync(guild=ctx.guild)   # makni stare komande po serveru da se ne dupliciraju
+        except Exception:
+            pass
+        await ctx.send(f"✅ Registrirano **{len(synced)}** slash komandi (globalno — rade na svim serverima).\n"
+                       "Osvježi Discord (Ctrl+R) pa upiši `/`.")
     except Exception as e:
         await ctx.send(f"❌ Greška pri sinkronizaciji: {e}")
+
+
+@bot.command(name="diag")
+@commands.has_permissions(administrator=True)
+async def diag(ctx):
+    """Dijagnostika bez logova: što je definirano, što je registrirano na Discordu i kako je sa spremanjem."""
+    g = ctx.guild
+    lines = [f"🩺 **Dijagnostika** — {bot.user} · server **{g.name}** (`{g.id}`)",
+             f"• Komandi u kodu: **{len(bot.tree.get_commands())}** (limit {DISCORD_COMMAND_LIMIT})",
+             f"• Sync pri startu: {SYNC_STATUS['global']}",
+             f"• Ovaj server: {SYNC_STATUS['guilds'].get(g.id, 'nije posebno obrađen')}",
+             f"• Latencija: {round(bot.latency * 1000)} ms",
+             f"• Spremanje: {_storage_backend_text()}"]
+    try:
+        glob = await bot.tree.fetch_commands()
+        lines.append(f"• Registrirano na Discordu **globalno: {len(glob)}**"
+                     + (" ✅" if len(glob) == len(bot.tree.get_commands()) else " ⚠️ (ne poklapa se s kodom — upiši `!sync`)"))
+        if glob:
+            lines.append("  `" + " ".join(f"/{c.name}" for c in glob[:8]) + " …`")
+    except Exception as e:
+        lines.append(f"• Globalne komande: ne mogu dohvatiti ({e})")
+    try:
+        gl = await bot.tree.fetch_commands(guild=g)
+        lines.append(f"• Registrirano **samo za ovaj server: {len(gl)}**" + (" (duplikati — upiši `!sync`)" if gl else " ✅"))
+    except Exception as e:
+        lines.append(f"• Komande po serveru: nedostupno ({'nema scope applications.commands' if getattr(e, 'status', None) == 403 else e})")
+    me = g.me
+    perms = ctx.channel.permissions_for(me)
+    lines.append(f"• Dozvole bota u ovom kanalu: slanje {'✅' if perms.send_messages else '❌'} · embed {'✅' if perms.embed_links else '❌'}")
+    lines.append(f"• Postavke servera: INF {'✅' if _gs(g.id).CHANNEL_ID else '❌'} · RP {'✅' if _gs(g.id).RP_CHANNEL_ID else '❌'} · "
+                 f"BIZ {'✅' if _gs(g.id).BIZ_CHANNEL_ID else '❌'}")
+    lines.append("Ako komande ne vidiš: `!sync`, pa Ctrl+R u Discordu.")
+    await ctx.send("\n".join(lines))
 
 
 # ==========================================
@@ -6476,25 +6518,10 @@ async def on_ready():
             print("Avatar postavljen.")
         except Exception as e:
             print(f"⚠️ Avatar nije postavljen: {e}")
-    # Guild sync RADI PRVI (prije viewova i schedulera) da komande uvijek budu registrirane,
-    # čak i ako nešto kasnije u on_ready pukne.
-    synced_guilds = 0
-    for guild in bot.guilds:
-        if guild.id in _SYNCED_GUILDS or await _sync_guild_commands_retry(guild):
-            synced_guilds += 1
-    print(f"✅ Slash komande sinkronizirane na {synced_guilds} server(a); definirano ukupno: {len(bot.tree.get_commands())}.")
-    if synced_guilds == 0:
-        print("⚠️ Nijedan guild nije sinkroniziran! Koristi !sync u Discord kanalu.")
-    # Komande se registriraju po serveru. Stare GLOBALNE komande iz prijašnjih verzija (npr. /status) ostaju na Discordu
-    # i na svakom serveru daju grešku jer ih kod više nema — makni ih, ali tek kad su komande uspješno na SVIM serverima.
-    global _GLOBAL_COMMANDS_WIPED
-    if bot.guilds and synced_guilds == len(bot.guilds) and not _GLOBAL_COMMANDS_WIPED and not os.environ.get('KEEP_GLOBAL_COMMANDS'):
-        try:
-            await bot.http.bulk_upsert_global_commands(bot.application_id, [])
-            _GLOBAL_COMMANDS_WIPED = True
-            print("🧹 Stare globalne slash komande uklonjene (sada postoje samo komande po serveru).")
-        except Exception as e:
-            print(f"⚠️ Čišćenje starih globalnih komandi nije uspjelo: {e}")
+    # Komande se registriraju GLOBALNO: rade na svakom serveru, pa i na onima gdje je bot dodan bez scope-a
+    # `applications.commands` (tamo registracija po serveru daje 403 Missing Access i komandi uopće nema).
+    # Radi se PRVI (prije viewova i schedulera) da komande budu registrirane čak i ako nešto kasnije u on_ready pukne.
+    await _sync_commands_once()
     for g in bot.guilds:
         st = _gs(g.id)
         if st.CHANNEL_ID == 0:
@@ -6557,8 +6584,56 @@ async def _sync_guild_commands(guild):
         return None
 
 
-_SYNCED_GUILDS = set()          # serveri na kojima su komande već uspješno registrirane u ovom pokretanju
+_SYNCED_GUILDS = set()          # (rezerva) serveri na kojima su komande registrirane po serveru
 _GLOBAL_COMMANDS_WIPED = False
+_COMMANDS_SYNCED = False        # globalni sync uspio u ovom pokretanju
+SYNC_STATUS = {'global': 'još nije pokrenut', 'guilds': {}}
+
+
+async def _sync_commands_once():
+    """Globalni sync + brisanje starih komandi po serverima (da se ne dupliciraju).
+    Ako globalni sync ne uspije, vraća se na stari način: registracija po serveru."""
+    global _COMMANDS_SYNCED
+    if _COMMANDS_SYNCED:
+        return
+    total = len(bot.tree.get_commands())
+    last_err = None
+    for attempt in range(3):
+        try:
+            synced = await bot.tree.sync()
+            _COMMANDS_SYNCED = True
+            SYNC_STATUS['global'] = f"OK — {len(synced)} komandi (definirano {total})"
+            print(f"✅ Globalni sync: {len(synced)} komandi registrirano (definirano {total}).")
+            break
+        except Exception as e:
+            last_err = e
+            detail = getattr(e, 'text', '') or ''
+            print(f"❌ Globalni sync greška (pokušaj {attempt + 1}/3): {e} {detail}")
+            if attempt < 2:
+                await asyncio.sleep(5 * (attempt + 1))
+    if not _COMMANDS_SYNCED:
+        SYNC_STATUS['global'] = f"GREŠKA — {last_err}"
+        ok = 0
+        for g in list(bot.guilds):
+            if await _sync_guild_commands_retry(g):
+                ok += 1
+            SYNC_STATUS['guilds'][g.id] = 'OK (po serveru)' if g.id in _SYNCED_GUILDS else 'GREŠKA'
+        print(f"⚠️ Rezerva: komande registrirane po serveru na {ok}/{len(bot.guilds)} server(a).")
+        if ok == 0:
+            print("⚠️ Komande nisu registrirane nigdje! Provjeri DISCORD_TOKEN, scope 'applications.commands' i koristi !diag.")
+        return
+    # Stare komande registrirane po serveru (iz prijašnjih verzija) brišemo — inače bi se na tom serveru vidjele dvaput.
+    for g in list(bot.guilds):
+        try:
+            bot.tree.clear_commands(guild=g)
+            await bot.tree.sync(guild=g)
+            SYNC_STATUS['guilds'][g.id] = 'čisto (koristi globalne komande)'
+        except Exception as e:
+            if getattr(e, 'status', None) == 403 or 'Missing Access' in str(e):
+                SYNC_STATUS['guilds'][g.id] = 'bot nema scope applications.commands — OK, koristi globalne komande'
+            else:
+                SYNC_STATUS['guilds'][g.id] = f'čišćenje nije uspjelo: {e}'
+                print(f"⚠️ [{g.name}] čišćenje starih komandi nije uspjelo: {e}")
 
 
 async def _sync_guild_commands_retry(guild, tries=3):
@@ -6575,8 +6650,9 @@ async def _sync_guild_commands_retry(guild, tries=3):
 async def on_guild_join(guild):
     _cur_gid.set(guild.id)
     await _preload_guild_states([guild])   # prazne postavke za novi server
-    # Bot dodan dok radi: odmah registriraj komande na novom serveru (prije se to radilo samo u on_ready).
-    await _sync_guild_commands(guild)
+    # Globalne komande rade i na novom serveru bez ikakvog dodatnog sync-a; rezerva samo ako globalni sync nije uspio.
+    if not _COMMANDS_SYNCED:
+        await _sync_guild_commands_retry(guild)
     for channel in guild.text_channels:
         if channel.permissions_for(guild.me).send_messages:
             embed = NHEmbed(
@@ -6593,6 +6669,21 @@ async def on_guild_join(guild):
             )
             await channel.send(embed=embed)
             break
+
+
+# Globalne komande vidljive su i u DM-u s botom — ograniči sve na servere.
+async def _tree_interaction_check(interaction: discord.Interaction) -> bool:
+    if interaction.guild_id is None:
+        await interaction.response.send_message("❌ Komande rade samo na serveru.", ephemeral=True)
+        return False
+    return True
+
+bot.tree.interaction_check = _tree_interaction_check
+for _cmd in bot.tree.get_commands():
+    try:
+        _cmd.guild_only = True       # skriva komandu u DM-u (ako ovu postavku verzija discord.py dopušta)
+    except Exception:
+        pass
 
 
 # ==========================================
