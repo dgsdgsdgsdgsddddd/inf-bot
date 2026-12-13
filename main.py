@@ -4970,9 +4970,30 @@ def _help_embeds_general():
     e2.set_footer(text="Većinu komandi mogu koristiti samo admini.")
     return [e1, e2]
 
-@bot.tree.command(name="help", description="Prikazuje popis svih komandi bota.")
+def _help_embed_short():
+    """Kratki /help: broj komandi + po jedan set komandi za svaki event. Detalji su u /<event>_help."""
+    e = NHEmbed(title=f"{family_name()} — Komande", color=NH_CREAM)
+    e.add_field(name="📊 Broj komandi", value=_command_count_text(), inline=False)
+    e.add_field(name="🧩 Svaki event ima svoje (postavke · status · pomoć)", value=(
+        "🚛 INF: `/inf_setup` `/inf_status` `/inf_help`\n🎭 RP: `/rp_setup` `/rp_status` `/rp_help`\n"
+        "💼 BIZ: `/biz_setup` `/biz_status` `/biz_help`\n💰 Bonus: `/eventsetup` `/bonus_status` `/bonushelp`\n"
+        "🔮 Sfere: `/sfere_panel` `/sfere_status` `/sfere_help`"), inline=False)
+    e.add_field(name="🔹 Opće", value=(
+        "`/setup` ime familije + svi kanali · `/status` pregled servera · `/ping`\n"
+        "`/evtab` tablica bonusa · `/zadnja_lista` arhiva · `/verification-setup` verifikacija"), inline=False)
+    e.set_footer(text="Detaljan popis komandi događaja: /inf_help, /rp_help, /biz_help, /bonushelp, /sfere_help")
+    return e
+
+@bot.tree.command(name="help", description="Kratki popis komandi i broj komandi po eventu.")
 async def help_all(interaction: discord.Interaction):
-    await interaction.response.send_message(embeds=_help_embeds_general(), ephemeral=True)
+    try:
+        await interaction.response.send_message(embed=_help_embed_short(), ephemeral=True)
+    except Exception as e:
+        print(f"❌ /help embed: {type(e).__name__}: {e}")
+        if not interaction.response.is_done():
+            await interaction.response.send_message(
+                "Komande: `/setup` `/status` · INF `/inf_help` · RP `/rp_help` · BIZ `/biz_help` · "
+                "Bonus `/bonushelp` · Sfere `/sfere_help`", ephemeral=True)
 
 @bot.tree.command(name="rp_help", description="Prikazuje sve RP komande.")
 @app_commands.default_permissions(administrator=True)
