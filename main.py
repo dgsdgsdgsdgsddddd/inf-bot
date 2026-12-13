@@ -510,6 +510,18 @@ class NHEmbed(discord.Embed):
 # ==========================================
 # POKRETANJE KODA U KONTEKSTU SERVERA + SELIDBA STARIH PODATAKA
 # ==========================================
+async def _preload_guild_states(guilds):
+    """Učitaj postavke servera u pozadinskoj niti: baza može biti spora i ne smije zamrznuti bota."""
+    for g in list(guilds):
+        if g.id in _GUILD_STATES:
+            continue
+        try:
+            st = await asyncio.to_thread(GuildState, g.id)
+            _GUILD_STATES.setdefault(g.id, st)
+        except Exception as e:
+            print(f"⚠️ Učitavanje postavki servera {getattr(g, 'name', g)} nije uspjelo: {e}")
+
+
 async def _run_in_guild(gid, fn, *args):
     """Izvrši `fn(*args)` tako da se `_G.*` odnosi na server `gid`."""
     token = _cur_gid.set(int(gid))
@@ -3074,7 +3086,7 @@ class FamilyNameModal(discord.ui.Modal, title="Ime familije"):
             await interaction.response.send_message(str(error), ephemeral=True)
             return
         await interaction.response.edit_message(
-            embed=family_setup_embed(), view=FamilySetupView(self.guild_id, self.author_id))
+            embed=family_setup_embed(interaction.guild), view=FamilySetupView(self.guild_id, self.author_id))
         updated, failed = await refresh_family_messages(
             self.guild_id, old_name, getattr(interaction, 'channel', None))
         if updated or failed:
@@ -3084,14 +3096,25 @@ class FamilyNameModal(discord.ui.Modal, title="Ime familije"):
             await interaction.followup.send(text, ephemeral=True)
 
 
-def family_setup_embed():
+def family_setup_embed(guild=None):
+    guild = guild or bot.get_guild(_cur_gid.get())
+
+    def chan(cid):
+        if not cid:
+            return "❌ nije postavljen"
+        ch = guild.get_channel(cid) if guild else None
+        return ch.mention if ch else f"⚠️ ID {cid} ne postoji na ovom serveru"
+
     embed = NHEmbed(title=f"⚙️ {family_name()} — Setup",
-        description="Klikni **Ime familije** za promjenu naziva na ovom serveru.\n"
-                    "Izabrano ime koristi se u novim listama, bonusima, sferama i porukama bota.\n"
-                    "Osvežavaju se i poznate liste i Sfere paneli, kao i poslednjih 100 poruka "
-                    "u ovom i podešenim kanalima. Za stariji nesačuvani panel ponovo koristi `/sfere_panel`.")
-    embed.add_field(name="Ime familije", value=discord.utils.escape_markdown(family_name()), inline=False)
-    embed.set_footer(text="Vidljivo samo tebi • Postavke vrijede samo za ovaj server")
+        description="Sve na jednom mjestu: **odaberi kanale** u izbornicima ispod i klikni **Ime familije** za novi naziv.\n"
+                    "Vremena, slotove, role i ostalo po eventu postavljaš gumbima **INF / RP / BIZ / Bonus**.\n"
+                    "Ime se mijenja u novim listama, bonusima, sferama i porukama bota (i u zadnjih 100 poruka u podešenim kanalima).")
+    embed.add_field(name="✏️ Ime familije", value=discord.utils.escape_markdown(family_name()), inline=False)
+    embed.add_field(name="🚛 INF kanal", value=chan(_G.CHANNEL_ID), inline=True)
+    embed.add_field(name="🎭 RP kanal", value=chan(_G.RP_CHANNEL_ID), inline=True)
+    embed.add_field(name="💼 BIZ kanal", value=chan(_G.BIZ_CHANNEL_ID), inline=True)
+    embed.add_field(name="💰 Bonus kanal", value=chan(_G.BONUS.get('channel_id')), inline=True)
+    embed.set_footer(text="Vidljivo samo tebi • Postavke vrijede samo za ovaj server • /status za pregled")
     return embed
 
 
@@ -3110,34 +3133,81 @@ class FamilySetupView(discord.ui.View):
         _cur_gid.set(self.guild_id)
         return True
 
-    @discord.ui.button(label="Ime familije", style=discord.ButtonStyle.primary)
+    async def _pick_channel(self, interaction, kind, select):
+        ch = select.values[0]
+        if (kind == 'inf' and _G.event_active) or (kind == 'rp' and _G.rp_event_active) or (kind == 'biz' and _G.biz_event_active):
+            await interaction.response.send_message(
+                f"⚠️ Ne možeš mijenjati kanal dok {kind.upper()} event traje. Koristi `/{kind}_force_end` prvo.", ephemeral=True)
+            return
+        if kind == 'inf':
+            _G.CHANNEL_ID = ch.id
+            save_settings()
+        elif kind == 'rp':
+            _G.RP_CHANNEL_ID = ch.id
+            save_settings()
+        elif kind == 'biz':
+            _G.BIZ_CHANNEL_ID = ch.id
+            save_settings()
+        else:
+            _G.BONUS['channel_id'] = ch.id
+            _save_bonus()
+        await interaction.response.edit_message(embed=family_setup_embed(interaction.guild), view=self)
+        real = interaction.guild.get_channel(ch.id)
+        if real is not None:
+            perms = real.permissions_for(interaction.guild.me)
+            missing = [n for n, ok in (("slanje poruka", perms.send_messages), ("embed linkovi", perms.embed_links),
+                                       ("pregled kanala", perms.view_channel)) if not ok]
+            if missing:
+                await interaction.followup.send(f"⚠️ Botu u {real.mention} fali: {', '.join(missing)}.", ephemeral=True)
+
+    @discord.ui.select(cls=discord.ui.ChannelSelect, channel_types=[discord.ChannelType.text],
+                       placeholder="🚛 INF kanal", min_values=1, max_values=1, row=0)
+    async def pick_inf(self, interaction, select):
+        await self._pick_channel(interaction, 'inf', select)
+
+    @discord.ui.select(cls=discord.ui.ChannelSelect, channel_types=[discord.ChannelType.text],
+                       placeholder="🎭 RP kanal", min_values=1, max_values=1, row=1)
+    async def pick_rp(self, interaction, select):
+        await self._pick_channel(interaction, 'rp', select)
+
+    @discord.ui.select(cls=discord.ui.ChannelSelect, channel_types=[discord.ChannelType.text],
+                       placeholder="💼 BIZ kanal", min_values=1, max_values=1, row=2)
+    async def pick_biz(self, interaction, select):
+        await self._pick_channel(interaction, 'biz', select)
+
+    @discord.ui.select(cls=discord.ui.ChannelSelect, channel_types=[discord.ChannelType.text],
+                       placeholder="💰 Bonus kanal", min_values=1, max_values=1, row=3)
+    async def pick_bonus(self, interaction, select):
+        await self._pick_channel(interaction, 'bonus', select)
+
+    @discord.ui.button(label="Ime familije", style=discord.ButtonStyle.primary, row=4)
     async def rename(self, interaction, button):
         await interaction.response.send_modal(FamilyNameModal(self.guild_id, self.author_id))
 
-    @discord.ui.button(label="INF podešavanja", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="INF podešavanja", style=discord.ButtonStyle.secondary, row=4)
     async def inf(self, interaction, button):
         await setup.callback(interaction)
 
-    @discord.ui.button(label="RP podešavanja", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="RP podešavanja", style=discord.ButtonStyle.secondary, row=4)
     async def rp(self, interaction, button):
         await setuprp.callback(interaction)
 
-    @discord.ui.button(label="BIZ podešavanja", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="BIZ podešavanja", style=discord.ButtonStyle.secondary, row=4)
     async def biz(self, interaction, button):
         await setupbiz.callback(interaction)
 
-    @discord.ui.button(label="Bonus podešavanja", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Bonus podešavanja", style=discord.ButtonStyle.secondary, row=4)
     async def bonus(self, interaction, button):
         await _open_bonus_setup(interaction)
 
 
-@bot.tree.command(name="setup", description="Postavi ime familije i otvori podešavanja bota.")
+@bot.tree.command(name="setup", description="Ime familije + kanali za INF, RP, BIZ i bonus — sve odjednom.")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
 async def family_setup(interaction: discord.Interaction):
     _cur_gid.set(interaction.guild_id)
-    await interaction.response.send_message(embed=family_setup_embed(),
+    await interaction.response.send_message(embed=family_setup_embed(interaction.guild),
         view=FamilySetupView(interaction.guild_id, interaction.user.id), ephemeral=True)
 
 
@@ -4813,20 +4883,60 @@ async def _open_bonus_setup(interaction: discord.Interaction):
 async def eventsetup(interaction: discord.Interaction):
     await _open_bonus_setup(interaction)
 
-@bot.tree.command(name="bonussetup", description="Interaktivni setup wizard za bonuse (isto kao /eventsetup).")
-@app_commands.default_permissions(administrator=True)
-async def bonussetup(interaction: discord.Interaction):
-    await _open_bonus_setup(interaction)
-
 
 # ==========================================
 # HELP KOMANDE
 # ==========================================
+DISCORD_COMMAND_LIMIT = 100   # Discordov limit chat komandi po serveru (guild)
+
+
+def _command_category(name: str) -> str:
+    if (name.startswith(('inf_', 'infon', 'infoff', 'infostatus'))
+            or name in ('ban', 'unban', 'banlist', 'blacklist_user', 'unblacklist_user', 'blacklist_list')):
+        return 'INF'
+    if name.startswith('rp_'):
+        return 'RP'
+    if name.startswith('biz_'):
+        return 'BIZ'
+    if name.startswith('sfere_'):
+        return 'Sfere'
+    if name.startswith(('verification-', 'rank-', 'hc-role-')) or name == 'copy-role':
+        return 'Verifikacija'
+    if name == 'zadnja_lista':
+        return 'Arhiva'
+    if name.startswith(('bonus', 'event', 'evtab')):
+        return 'Bonus'
+    return 'Opće'
+
+
+def _command_counts():
+    """({kategorija: broj}, ukupno) za sve registrirane slash komande."""
+    counts = {}
+    cmds = list(bot.tree.get_commands())
+    for c in cmds:
+        k = _command_category(c.name)
+        counts[k] = counts.get(k, 0) + 1
+    return counts, len(cmds)
+
+
+def _command_count_text():
+    counts, total = _command_counts()
+    order = ['INF', 'RP', 'BIZ', 'Bonus', 'Sfere', 'Verifikacija', 'Arhiva', 'Opće']
+    icons = {'INF': '🚛', 'RP': '🎭', 'BIZ': '💼', 'Bonus': '💰', 'Sfere': '🔮', 'Verifikacija': '🛡️', 'Arhiva': '🗂️', 'Opće': '🔹'}
+    parts = [f"{icons[k]} **{k}**: {counts[k]}" for k in order if counts.get(k)]
+    return " · ".join(parts) + f"\n**Ukupno: {total}/{DISCORD_COMMAND_LIMIT}** (Discordov limit po serveru)"
+
+
 def _help_embeds_general():
     e1 = NHEmbed(title=f"{family_name()} — Sve komande (1/2)", color=NH_CREAM)
+    e1.add_field(name="📊 Broj komandi", value=_command_count_text(), inline=False)
+    e1.add_field(name="🧩 Svaki event ima svoje", value=(
+        "🚛 `/inf_setup` `/inf_status` `/inf_help`\n🎭 `/rp_setup` `/rp_status` `/rp_help`\n"
+        "💼 `/biz_setup` `/biz_status` `/biz_help`\n💰 `/eventsetup` `/bonus_status` `/bonushelp`\n"
+        "🔮 `/sfere_panel` `/sfere_status` `/sfere_help`"), inline=False)
     e1.add_field(name="🔹 Opće", value=(
-        "`/help` — ova poruka\n`/inf_help` `/rp_help` `/biz_help` `/bonushelp` — detalji po eventu\n"
-        "`/ping` — latencija bota\n`/evtab` — trenutna tablica bonusa"), inline=False)
+        "`/setup` — ime familije + svi kanali odjednom\n`/status` — pregled cijelog servera\n"
+        "`/help` — ova poruka\n`/ping` — latencija bota\n`/evtab` — trenutna tablica bonusa"), inline=False)
     e1.add_field(name="🚛 INF", value=(
         "`/inf_setup` `/inf_force_start` `/inf_force_end` `/inf_reroll` `/inf_winner` `/inf_clearwinner` `/inf_history`\n"
         "`/inf_status` `/infostatus` `/inf_remind` `/infon` `/infoff` `/inf_add` `/inf_kick`\n"
@@ -4842,7 +4952,7 @@ def _help_embeds_general():
         "`/biz_status` `/biz_remind` `/biz_vc_remind` `/biz_add` `/biz_kick`"), inline=False)
     e2.add_field(name="🔮 Sfere", value=(
         "`/sfere_panel` — objavi poruku s gumbima **Napad** i **Obrana** (klik pita kad se lista zatvara i pokreće je)\n"
-        "`/sfere_prio` `/sfere_prio_off` — priority rola · `/sfere_kraj` — obriši liste u ovom kanalu\n"
+        "`/sfere_prio` `/sfere_prio_off` — priority rola · `/sfere_kraj` — obriši liste u ovom kanalu · `/sfere_status` `/sfere_help`\n"
         "`/sfere_kick_role` — odaberi koje rolove smiju micati ljude s liste (gumb **Makni**), admini uvijek mogu.\n"
         "*Lista se zatvara 5 min prije (stiže popis), briše 10 min nakon.*"), inline=False)
     e2.add_field(name="🛡️ Verifikacija", value=(
@@ -4852,7 +4962,7 @@ def _help_embeds_general():
         "`/zadnja_lista` — prikaži spremljenu zadnju INF/RP/BIZ/Sfere listu ili tablicu bonusa (zadnjih 5 po eventu)\n"
         "`/bonus_vrati` — vrati tablicu bonusa iz arhive"), inline=False)
     e2.add_field(name="💰 Bonus", value=(
-        "`/bonussetup` `/eventsetup` `/event` `/bonusadd` `/bonusmin` `/bonusrem` `/event_kraj` `/evtab`\n"
+        "`/eventsetup` `/bonus_status` `/event` `/bonusadd` `/bonusmin` `/bonusrem` `/event_kraj` `/evtab`\n"
         "`/bonus_tablica` `/bonus_dodaj` `/bonus_oduzmi` `/bonus_ukloni`\n"
         "`/bonus_ispis` `/bonus_reset` `/bonus_kanal` `/bonus_role` `/bonushelp`"), inline=False)
     e2.set_footer(text="Većinu komandi mogu koristiti samo admini.")
@@ -4901,7 +5011,8 @@ async def helpbiz(interaction: discord.Interaction):
 
 def _bonus_help_embed():
     e = NHEmbed(title=f"{family_name()} — Bonus Komande", color=NH_CREAM)
-    e.add_field(name="/bonussetup  ili  /eventsetup", value="Interaktivni wizard — kanal, dan i sat ispisa/reseta, rola za unos, pokreni/zaustavi unos, tablica, reset.", inline=False)
+    e.add_field(name="/eventsetup", value="Interaktivni wizard — kanal, dan i sat ispisa/reseta, rola za unos, pokreni/zaustavi unos, tablica, reset.", inline=False)
+    e.add_field(name="/bonus_status", value="Pregled bonusa: je li unos aktivan, kanal, role, broj igrača i ukupan iznos, kada je automatski ispis.", inline=False)
     e.add_field(name="/event  ili  /bonusadd", value="Pokreće unos bonusa u kanalu i dodaje listu. Piši `@korisnik iznos` (npr. `@jakov 10000`) — bot zbraja. Listu možeš poslati u jednoj poruci: `/event` pa u novim redovima `@jakov 10000`, `@leon 1000`...", inline=False)
     e.add_field(name="/bonusmin", value="Oduzima bonus označenima: `@jakov 20000` → jakovu se oduzima 20.000. Radi i lista: `@jakov 20000 @leon 500` (ili poruka `/bonusmin` + novi redovi).", inline=False)
     e.add_field(name="/bonusrem", value="Briše bonuse **svima koje označiš**: `/bonusrem @jakov @leon` → obojica nestaju iz tablice.", inline=False)
@@ -4914,14 +5025,141 @@ def _bonus_help_embed():
     e.set_footer(text="Unos preko poruka: admini + opcionalna bonus rola. Komande /bonusadd, /bonusmin, /bonusrem samo admini.")
     return e
 
+# ==========================================
+# STATUS KOMANDE — /status (cijeli server) + svaki event ima svoj status i help
+# ==========================================
+def _status_channel_line(guild: discord.Guild, ch_id):
+    """(tekst, problem?) za kanal eventa — uključuje provjeru dozvola bota."""
+    if not ch_id:
+        return "❌ kanal nije postavljen — `/setup`", True
+    ch = guild.get_channel(ch_id)
+    if ch is None:
+        return f"⚠️ kanal ID `{ch_id}` ne postoji na ovom serveru — `/setup`", True
+    perms = ch.permissions_for(guild.me)
+    missing = [n for n, ok in (("pregled kanala", perms.view_channel), ("slanje poruka", perms.send_messages),
+                               ("embed linkovi", perms.embed_links)) if not ok]
+    if missing:
+        return f"⚠️ {ch.mention} — botu fali: {', '.join(missing)}", True
+    return f"✅ {ch.mention}", False
+
+
+@bot.tree.command(name="status", description="Pregled cijelog servera: INF, RP, BIZ, bonus, Sfere i spremanje.")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def status_all(interaction: discord.Interaction):
+    g = interaction.guild
+    now = datetime.now(TIMEZONE)
+    minute = now.minute
+    problems = 0
+
+    def event_block(ch_id, active, locked, parts, slots, next_txt):
+        nonlocal problems
+        line, bad = _status_channel_line(g, ch_id)
+        problems += 1 if bad else 0
+        if active:
+            state = f"🟢 AKTIVAN — {'🔒 zaključan' if locked else '🔓 otvoren'} · lista {len(parts)}/{slots}"
+        else:
+            state = f"⚪ nije aktivan · {next_txt}"
+        return f"{line}\n{state}"
+
+    inf_next = f"sljedeći start za **{(_G.START_MINUTE - minute) % 60} min** (:{str(_G.START_MINUTE).zfill(2)})"
+    rp_hrs = ", ".join(f"{h:02d}:XX" for h in sorted(_G.RP_HOURS)) if _G.RP_HOURS else "sati nisu postavljeni"
+    biz_hrs = ", ".join(f"{h:02d}:XX" for h in sorted(_G.BIZ_HOURS)) if _G.BIZ_HOURS else "sati nisu postavljeni"
+
+    e = NHEmbed(title=f"📊 {family_name()} — Status · {g.name}", color=NH_CREAM)
+    e.add_field(name="🚛 INF  ·  /inf_status", value=event_block(
+        _G.CHANNEL_ID, _G.event_active, _G.join_button_locked, _G.current_participants, _G.MAX_SLOTS, inf_next), inline=False)
+    e.add_field(name="🎭 RP  ·  /rp_status", value=event_block(
+        _G.RP_CHANNEL_ID, _G.rp_event_active, _G.rp_join_button_locked, _G.rp_current_participants, _G.RP_MAX_SLOTS,
+        f"sati: {rp_hrs}"), inline=False)
+    e.add_field(name="💼 BIZ  ·  /biz_status", value=event_block(
+        _G.BIZ_CHANNEL_ID, _G.biz_event_active, _G.biz_join_button_locked, _G.biz_current_participants, _G.BIZ_MAX_SLOTS,
+        f"sati: {biz_hrs}"), inline=False)
+    b = _G.BONUS
+    b_line, b_bad = _status_channel_line(g, b.get('channel_id'))
+    problems += 1 if b_bad else 0
+    e.add_field(name="💰 Bonus  ·  /bonus_status", value=(
+        f"{b_line}\n{'🟢 unos aktivan' if b.get('active') else '⚪ unos nije aktivan'} · "
+        f"{len(b.get('totals') or {})} igrača u tablici"), inline=False)
+    e.add_field(name="🔮 Sfere  ·  /sfere_status", value=f"{len(_G.sfere_events)} aktivnih lista", inline=True)
+    e.add_field(name="🚫 Ban / blacklist", value=f"{len(_G.BAN_USERS)} / {len(_G.BLACKLIST_USERS)}", inline=True)
+    counts, total = _command_counts()
+    e.add_field(name="🧮 Komande", value=f"{total}/{DISCORD_COMMAND_LIMIT} (`/help` za popis)", inline=True)
+    e.add_field(name="💾 Spremanje", value=_storage_backend_text(), inline=False)
+    if problems:
+        e.set_footer(text=f"⚠️ {problems} problem(a) — popravi u /setup · {now.strftime('%H:%M')}")
+    else:
+        e.set_footer(text=f"Kanali su u redu · {now.strftime('%H:%M')} ({TIMEZONE})")
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+
+@bot.tree.command(name="bonus_status", description="[Bonus] Unos, kanal, role, tablica i vrijeme automatskog ispisa.")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def bonus_status(interaction: discord.Interaction):
+    g = interaction.guild
+    b = _G.BONUS
+    ch_line, _bad = _status_channel_line(g, b.get('channel_id'))
+    roles = [g.get_role(int(r)) for r in (b.get('role_ids') or [])]
+    roles_txt = ", ".join(r.mention for r in roles if r) or "samo admini"
+    totals = b.get('totals') or {}
+    try:
+        grand = _fmt_money(sum(int(v) for v in totals.values()))
+    except Exception:
+        grand = "?"
+    e = NHEmbed(title=f"💰 {family_name()} — Bonus status", color=NH_CREAM)
+    e.add_field(name="Unos", value="🟢 aktivan" if b.get('active') else "⚪ nije aktivan", inline=True)
+    e.add_field(name="Igrača u tablici", value=str(len(totals)), inline=True)
+    e.add_field(name="Ukupno", value=grand, inline=True)
+    e.add_field(name="📡 Kanal za ispis", value=ch_line, inline=False)
+    e.add_field(name="🔑 Tko smije unositi", value=roles_txt, inline=False)
+    e.add_field(name="📅 Automatski ispis i reset", value=f"**{_bonus_schedule_text().capitalize()}** (Europe/Zagreb)", inline=False)
+    e.set_footer(text="/eventsetup za postavke • /bonushelp za sve komande")
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+
+@bot.tree.command(name="sfere_status", description="[Sfere] Aktivne liste, priority rola i paneli na ovom serveru.")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def sfere_status(interaction: discord.Interaction):
+    g = interaction.guild
+    evs = sorted(_G.sfere_events.values(), key=lambda x: x.get('end_ts', 0))
+    lines = []
+    for ev in evs[:10]:
+        ch = g.get_channel(ev.get('channel_id'))
+        label, emoji, _txt = SFERE_MODES.get(ev.get('mode'), ('Lista', '📋', ''))
+        lines.append(f"{emoji} **{label}** u {ch.mention if ch else '?'} — {len(ev.get('participants') or [])}/{ev.get('max_slots', '?')}"
+                     f" · zatvara <t:{int(ev.get('end_ts', 0))}:R>{' · 🔒' if ev.get('locked') else ''}")
+    if len(evs) > 10:
+        lines.append(f"… i još {len(evs) - 10}")
+    prio = g.get_role(_G.SFERE_PRIORITY_ROLE_ID) if _G.SFERE_PRIORITY_ROLE_ID else None
+    kicks = [g.get_role(int(r)) for r in (_G.SFERE_KICK_ROLE_IDS or [])]
+    e = NHEmbed(title=f"🔮 {family_name()} — Sfere status", color=NH_CREAM)
+    e.add_field(name=f"Aktivne liste ({len(evs)})", value="\n".join(lines) or "*nema aktivnih lista*", inline=False)
+    e.add_field(name="⭐ Priority rola", value=prio.mention if prio else "*nije postavljena*", inline=True)
+    e.add_field(name="➖ Smiju micati s liste", value=", ".join(r.mention for r in kicks if r) or "samo admini", inline=True)
+    e.add_field(name="📌 Paneli", value=str(len(_G.SFERE_PANEL_MESSAGES)), inline=True)
+    e.set_footer(text="/sfere_panel objavljuje panel • /sfere_help za sve komande")
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+
+@bot.tree.command(name="sfere_help", description="[Sfere] Prikazuje sve Sfere komande.")
+@app_commands.default_permissions(administrator=True)
+async def sfere_help(interaction: discord.Interaction):
+    e = NHEmbed(title=f"{family_name()} — Sfere Komande", color=NH_CREAM)
+    e.add_field(name="/sfere_panel", value="Objavljuje poruku s gumbima **Napad** i **Obrana** — klik pita kad se lista zatvara i pokreće je.", inline=False)
+    e.add_field(name="/sfere_status", value="Aktivne liste, priority rola i paneli na ovom serveru.", inline=False)
+    e.add_field(name="/sfere_prio @Rol  ·  /sfere_prio_off", value="Priority rola (ima prednost kad je lista puna) · uklanja je.", inline=False)
+    e.add_field(name="/sfere_kick_role", value="Odaberi koje rolove smiju micati ljude s liste (gumb **Makni**). Admini uvijek mogu.", inline=False)
+    e.add_field(name="/sfere_kraj", value="Odmah briše sve aktivne Sfere liste u ovom kanalu.", inline=False)
+    e.add_field(name="/zadnja_lista", value="Prikaži spremljenu zadnju Sfere listu (i INF/RP/BIZ/bonus).", inline=False)
+    e.set_footer(text="Lista se zatvara 5 min prije (stiže popis), briše 10 min nakon.")
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+
 @bot.tree.command(name="bonushelp", description="Prikazuje sve komande za tjedne bonuse.")
 @app_commands.default_permissions(administrator=True)
 async def bonushelp(interaction: discord.Interaction):
-    await interaction.response.send_message(embed=_bonus_help_embed(), ephemeral=True)
-
-@bot.tree.command(name="helpbonus", description="Prikazuje sve komande za tjedne bonuse (isto kao /bonushelp).")
-@app_commands.default_permissions(administrator=True)
-async def helpbonus(interaction: discord.Interaction):
     await interaction.response.send_message(embed=_bonus_help_embed(), ephemeral=True)
 
 
@@ -6224,7 +6462,8 @@ async def copy_role(interaction: discord.Interaction, source_role: discord.Role,
 async def on_ready():
     print(f"✅ LOGGED IN AS {bot.user} (ID: {bot.user.id})")
     print(f"💾 Spremanje: {_storage_backend_text()}")
-    _migrate_legacy_storage()
+    await asyncio.to_thread(_migrate_legacy_storage)
+    await _preload_guild_states(bot.guilds)
     try:
         await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name="Familija • /setup"))
     except Exception as e:
@@ -6241,16 +6480,18 @@ async def on_ready():
     # čak i ako nešto kasnije u on_ready pukne.
     synced_guilds = 0
     for guild in bot.guilds:
-        if await _sync_guild_commands(guild) is not None:
+        if guild.id in _SYNCED_GUILDS or await _sync_guild_commands_retry(guild):
             synced_guilds += 1
     print(f"✅ Slash komande sinkronizirane na {synced_guilds} server(a); definirano ukupno: {len(bot.tree.get_commands())}.")
     if synced_guilds == 0:
         print("⚠️ Nijedan guild nije sinkroniziran! Koristi !sync u Discord kanalu.")
     # Komande se registriraju po serveru. Stare GLOBALNE komande iz prijašnjih verzija (npr. /status) ostaju na Discordu
     # i na svakom serveru daju grešku jer ih kod više nema — makni ih, ali tek kad su komande uspješno na SVIM serverima.
-    if bot.guilds and synced_guilds == len(bot.guilds) and not os.environ.get('KEEP_GLOBAL_COMMANDS'):
+    global _GLOBAL_COMMANDS_WIPED
+    if bot.guilds and synced_guilds == len(bot.guilds) and not _GLOBAL_COMMANDS_WIPED and not os.environ.get('KEEP_GLOBAL_COMMANDS'):
         try:
             await bot.http.bulk_upsert_global_commands(bot.application_id, [])
+            _GLOBAL_COMMANDS_WIPED = True
             print("🧹 Stare globalne slash komande uklonjene (sada postoje samo komande po serveru).")
         except Exception as e:
             print(f"⚠️ Čišćenje starih globalnih komandi nije uspjelo: {e}")
@@ -6306,6 +6547,7 @@ async def _sync_guild_commands(guild):
         bot.tree.copy_global_to(guild=guild)
         synced = await bot.tree.sync(guild=guild)
         print(f"✅ Guild sync ({guild.name}): {len(synced)} komandi registrirano")
+        _SYNCED_GUILDS.add(guild.id)
         return len(synced)
     except Exception as e:
         detail = getattr(e, 'text', '') or ''
@@ -6315,10 +6557,24 @@ async def _sync_guild_commands(guild):
         return None
 
 
+_SYNCED_GUILDS = set()          # serveri na kojima su komande već uspješno registrirane u ovom pokretanju
+_GLOBAL_COMMANDS_WIPED = False
+
+
+async def _sync_guild_commands_retry(guild, tries=3):
+    """Sync s ponovnim pokušajem (privremene greške / rate limit)."""
+    for i in range(tries):
+        if await _sync_guild_commands(guild) is not None:
+            return True
+        if i < tries - 1:
+            await asyncio.sleep(5 * (i + 1))
+    return False
+
+
 @bot.event
 async def on_guild_join(guild):
     _cur_gid.set(guild.id)
-    _gs(guild.id)   # napravi prazne postavke za novi server
+    await _preload_guild_states([guild])   # prazne postavke za novi server
     # Bot dodan dok radi: odmah registriraj komande na novom serveru (prije se to radilo samo u on_ready).
     await _sync_guild_commands(guild)
     for channel in guild.text_channels:
