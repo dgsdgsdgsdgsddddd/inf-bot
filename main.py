@@ -3981,7 +3981,7 @@ async def help_all(interaction: discord.Interaction):
     embed = NHEmbed(
         title=f"📖 {family_name()} — Pomoć",
         description=(f"Dostupno ti je **{total}** komandi.\n"
-                     "Objašnjenje svake komande: `/helpinf`\n"
+                     "Objašnjenja: `/helpinf` `/helprp` `/helpbiz` `/helpbonus` `/helpban` `/helpsfere` `/helpverify`\n"
                      "Stanje svih evenata: `/status`\n\u200b"))
     for g, items in groups.items():
         if not items:
@@ -4030,51 +4030,77 @@ async def status_all(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-@bot.tree.command(name="helpinf", description="Objašnjava svaku komandu bota (INF, RP, BIZ, Bonus i ostalo).")
-async def helpinf(interaction: discord.Interaction):
+_HELP_CATS = {
+    "inf":   ("🚛 INF", lambda n: n.startswith("inf")),
+    "rp":    ("🎭 RP", lambda n: n.startswith("rp_")),
+    "biz":   ("💼 BIZ", lambda n: n.startswith("biz_")),
+    "ban":   ("🚫 Ban / Blacklist", lambda n: "ban" in n or "blacklist" in n),
+    "sfere": ("🔮 Sfere", lambda n: n.startswith("sfere")),
+    "verify": ("🛡️ Verifikacija i role", lambda n: n.startswith(("verification", "rank-", "hc-role", "copy-role"))),
+}
+
+
+async def _send_category_help(interaction: discord.Interaction, key: str):
+    """Objašnjava svaku komandu jedne kategorije (opis + parametri)."""
     is_admin = _is_admin(interaction.guild, interaction.user.id)
-    groups = {g: [] for g, _ in _HELP_GROUPS}
-    groups["⚙️ Ostalo"] = []
+    title, match = _HELP_CATS[key]
+    items = []
     for cmd in sorted(bot.tree.get_commands(), key=lambda c: c.name):
-        if not isinstance(cmd, app_commands.Command):
+        if not isinstance(cmd, app_commands.Command) or not match(cmd.name):
             continue
         perms = getattr(cmd, "default_permissions", None)
         admin_only = perms is not None and perms.administrator
         if admin_only and not is_admin:
             continue
         params = " ".join(f"<{p.name}>" if p.required else f"[{p.name}]" for p in cmd.parameters)
-        name = f"/{cmd.name} {params}".strip()
         desc = (cmd.description or "—").removeprefix("[INF] ")
         for p in cmd.parameters:
             if p.description and p.description != "…":
                 desc += f"\n└ `{p.name}` — {p.description}"
         if admin_only:
             desc += "\n🔒 *samo admin*"
-        item = (name[:256], desc[:1024])
-        for g, match in _HELP_GROUPS:
-            if match(cmd.name):
-                groups[g].append(item)
-                break
-        else:
-            groups["⚙️ Ostalo"].append(item)
-
-    embeds = []
-    for g, items in groups.items():
-        for start in range(0, len(items), 12):   # 12 polja ≈ ispod 6000 znakova po poruci
-            part = items[start:start + 12]
-            page = f" ({start // 12 + 1}/{(len(items) + 11) // 12})" if len(items) > 12 else ""
-            e = NHEmbed(title=f"{g} — objašnjenje komandi{page}",
-                        description=f"{family_name()} · `<obavezno>` `[opcionalno]`")
-            for n, d in part:
-                e.add_field(name=n, value=d, inline=False)
-            embeds.append(e)
-    if not embeds:
-        await interaction.response.send_message("Nema dostupnih komandi.", ephemeral=True)
+        items.append((f"/{cmd.name} {params}".strip()[:256], desc[:1024]))
+    if not items:
+        await interaction.response.send_message("Nema komandi koje možeš koristiti u ovoj kategoriji.", ephemeral=True)
         return
-    embeds[-1].set_footer(text="Kratki popis: /help · Stanje: /status")
+    embeds = []
+    pages = (len(items) + 11) // 12
+    for i in range(0, len(items), 12):
+        page = f" ({i // 12 + 1}/{pages})" if pages > 1 else ""
+        e = NHEmbed(title=f"{title} — komande{page}",
+                    description=f"{family_name()} · `<obavezno>` `[opcionalno]`")
+        for n, d in items[i:i + 12]:
+            e.add_field(name=n, value=d, inline=False)
+        embeds.append(e)
+    embeds[-1].set_footer(text="Sve komande: /help · Stanje: /status")
     await interaction.response.send_message(embed=embeds[0], ephemeral=True)
     for e in embeds[1:]:
         await interaction.followup.send(embed=e, ephemeral=True)
+
+
+@bot.tree.command(name="helpinf", description="Objašnjava svaku INF komandu.")
+async def helpcat_inf(interaction: discord.Interaction):
+    await _send_category_help(interaction, "inf")
+
+@bot.tree.command(name="helprp", description="Objašnjava svaku RP komandu.")
+async def helpcat_rp(interaction: discord.Interaction):
+    await _send_category_help(interaction, "rp")
+
+@bot.tree.command(name="helpbiz", description="Objašnjava svaku BIZ komandu.")
+async def helpcat_biz(interaction: discord.Interaction):
+    await _send_category_help(interaction, "biz")
+
+@bot.tree.command(name="helpban", description="Objašnjava komande za ban i blacklist.")
+async def helpcat_ban(interaction: discord.Interaction):
+    await _send_category_help(interaction, "ban")
+
+@bot.tree.command(name="helpsfere", description="Objašnjava svaku Sfere komandu.")
+async def helpcat_sfere(interaction: discord.Interaction):
+    await _send_category_help(interaction, "sfere")
+
+@bot.tree.command(name="helpverify", description="Objašnjava komande za verifikaciju, rankove i role.")
+async def helpcat_verify(interaction: discord.Interaction):
+    await _send_category_help(interaction, "verify")
 
 
 # ==========================================
