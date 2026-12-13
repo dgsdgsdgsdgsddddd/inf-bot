@@ -644,21 +644,6 @@ discord.Interaction.__init__ = _interaction_init_with_guild
 # ==========================================
 # HELPERS
 # ==========================================
-def _is_admin(guild: discord.Guild, user_id: int) -> bool:
-    if guild is None:
-        return False
-    member = guild.get_member(user_id)
-    return bool(member and member.guild_permissions.administrator)
-
-
-def _help_is_admin(interaction: discord.Interaction) -> bool:
-    """Prava za help čitaj iz interakcije; member cache ne smije sakriti admin komande."""
-    guild = interaction.guild
-    if guild is None:
-        return False
-    user = interaction.user
-    return bool(user.id == guild.owner_id or user.guild_permissions.administrator)
-
 async def _get_channel(channel_id: int):
     """Get a channel from cache, falling back to fetch if not cached."""
     if not channel_id:
@@ -3969,15 +3954,11 @@ _HELP_GROUPS = [
 
 @bot.tree.command(name="help", description="Prikazuje sve komande bota, grupirane po kategorijama.")
 async def help_all(interaction: discord.Interaction):
-    is_admin = _help_is_admin(interaction)
     groups = {g: [] for g, _ in _HELP_GROUPS}
     groups["⚙️ Ostalo"] = []
     total = 0
     for cmd in sorted(bot.tree.get_commands(), key=lambda c: c.name):
         if not isinstance(cmd, app_commands.Command):
-            continue
-        perms = getattr(cmd, "default_permissions", None)
-        if perms is not None and perms.administrator and not is_admin:
             continue
         total += 1
         for g, match in _HELP_GROUPS:
@@ -3989,7 +3970,7 @@ async def help_all(interaction: discord.Interaction):
 
     embed = NHEmbed(
         title=f"📖 {family_name()} — Pomoć",
-        description=(f"Dostupno ti je **{total}** komandi.\n"
+        description=(f"Bot ima **{total}** komandi. 🔒 = samo admini.\n"
                      "Objašnjenja: `/helpinf` `/helprp` `/helpbiz` `/helpbonus` `/helpban` `/helpsfere` `/helpverify`\n"
                      "Stanje svih evenata: `/status`\n\u200b"))
     for g, items in groups.items():
@@ -4051,7 +4032,6 @@ _HELP_CATS = {
 
 async def _send_category_help(interaction: discord.Interaction, key: str):
     """Objašnjava svaku komandu jedne kategorije (opis + parametri)."""
-    is_admin = _help_is_admin(interaction)
     title, match = _HELP_CATS[key]
     items = []
     for cmd in sorted(bot.tree.get_commands(), key=lambda c: c.name):
@@ -4059,8 +4039,6 @@ async def _send_category_help(interaction: discord.Interaction, key: str):
             continue
         perms = getattr(cmd, "default_permissions", None)
         admin_only = perms is not None and perms.administrator
-        if admin_only and not is_admin:
-            continue
         params = " ".join(f"<{p.name}>" if p.required else f"[{p.name}]" for p in cmd.parameters)
         desc = (cmd.description or "—").removeprefix("[INF] ")
         for p in cmd.parameters:
