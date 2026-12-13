@@ -650,6 +650,15 @@ def _is_admin(guild: discord.Guild, user_id: int) -> bool:
     member = guild.get_member(user_id)
     return bool(member and member.guild_permissions.administrator)
 
+
+def _help_is_admin(interaction: discord.Interaction) -> bool:
+    """Prava za help čitaj iz interakcije; member cache ne smije sakriti admin komande."""
+    guild = interaction.guild
+    if guild is None:
+        return False
+    user = interaction.user
+    return bool(user.id == guild.owner_id or user.guild_permissions.administrator)
+
 async def _get_channel(channel_id: int):
     """Get a channel from cache, falling back to fetch if not cached."""
     if not channel_id:
@@ -3960,7 +3969,7 @@ _HELP_GROUPS = [
 
 @bot.tree.command(name="help", description="Prikazuje sve komande bota, grupirane po kategorijama.")
 async def help_all(interaction: discord.Interaction):
-    is_admin = _is_admin(interaction.guild, interaction.user.id)
+    is_admin = _help_is_admin(interaction)
     groups = {g: [] for g, _ in _HELP_GROUPS}
     groups["⚙️ Ostalo"] = []
     total = 0
@@ -4042,7 +4051,7 @@ _HELP_CATS = {
 
 async def _send_category_help(interaction: discord.Interaction, key: str):
     """Objašnjava svaku komandu jedne kategorije (opis + parametri)."""
-    is_admin = _is_admin(interaction.guild, interaction.user.id)
+    is_admin = _help_is_admin(interaction)
     title, match = _HELP_CATS[key]
     items = []
     for cmd in sorted(bot.tree.get_commands(), key=lambda c: c.name):
