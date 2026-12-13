@@ -644,6 +644,12 @@ discord.Interaction.__init__ = _interaction_init_with_guild
 # ==========================================
 # HELPERS
 # ==========================================
+def _is_admin(guild: discord.Guild, user_id: int) -> bool:
+    if guild is None:
+        return False
+    member = guild.get_member(user_id)
+    return bool(member and member.guild_permissions.administrator)
+
 async def _get_channel(channel_id: int):
     """Get a channel from cache, falling back to fetch if not cached."""
     if not channel_id:
@@ -3941,156 +3947,6 @@ async def help_command(interaction: discord.Interaction):
 
 
 # ==========================================
-# /help, /status, /helpinf
-# ==========================================
-_HELP_GROUPS = [
-    ("🚛 INF", lambda n: n.startswith("inf") or n == "infostatus"),
-    ("🎭 RP", lambda n: n.startswith("rp_")),
-    ("💼 BIZ", lambda n: n.startswith("biz_")),
-    ("💰 Bonus", lambda n: n.startswith("bonus") or n == "event"),
-    ("🚫 Ban / Blacklist", lambda n: "ban" in n or "blacklist" in n),
-]
-
-
-@bot.tree.command(name="help", description="Prikazuje sve komande bota, grupirane po kategorijama.")
-async def help_all(interaction: discord.Interaction):
-    groups = {g: [] for g, _ in _HELP_GROUPS}
-    groups["⚙️ Ostalo"] = []
-    total = 0
-    for cmd in sorted(bot.tree.get_commands(), key=lambda c: c.name):
-        if not isinstance(cmd, app_commands.Command):
-            continue
-        total += 1
-        for g, match in _HELP_GROUPS:
-            if match(cmd.name):
-                groups[g].append(f"`/{cmd.name}`")
-                break
-        else:
-            groups["⚙️ Ostalo"].append(f"`/{cmd.name}`")
-
-    embed = NHEmbed(
-        title=f"📖 {family_name()} — Pomoć",
-        description=(f"Bot ima **{total}** komandi. 🔒 = samo admini.\n"
-                     "Objašnjenja: `/helpinf` `/helprp` `/helpbiz` `/helpbonus` `/helpban` `/helpsfere` `/helpverify`\n"
-                     "Stanje svih evenata: `/status`\n\u200b"))
-    for g, items in groups.items():
-        if not items:
-            continue
-        for i, chunk in enumerate(_nh_columns([" ".join(items)], per_field_limit=1000) if len(" ".join(items)) <= 1000
-                                  else _nh_columns(items, per_field_limit=1000)):
-            embed.add_field(name=(f"{g} · {len(items)}" if i == 0 else "\u200b"),
-                            value=chunk.replace("\n", " "), inline=False)
-    embed.set_footer(text="Poruka je vidljiva samo tebi")
-    await interaction.response.send_message(embed=embed, ephemeral=True)
-
-
-def _status_block(active, locked, count, max_slots, next_text):
-    if active:
-        state = "🔴 **Zaključano**" if locked else "🟢 **Otvoreno**"
-        return f"{state}\n**{count}/{max_slots}** mjesta\n`{_nh_bar(count, max_slots, 8)}`"
-    return f"⚪ Neaktivan\n{next_text}"
-
-
-def _hours_text(hours, start):
-    return ", ".join(f"{h:02d}:{str(start).zfill(2)}" for h in sorted(hours)) if hours else "*nije zakazano*"
-
-
-@bot.tree.command(name="status", description="Pregled stanja bota i svih evenata (INF, RP, BIZ).")
-async def status_all(interaction: discord.Interaction):
-    now = datetime.now(TIMEZONE)
-    any_active = _G.event_active or _G.rp_event_active or _G.biz_event_active
-    embed = NHEmbed(title=f"📊 {family_name()} — Status",
-                    description=f"🤖 Bot online · ping **{round(bot.latency * 1000)} ms**",
-                    color=NH_CREAM if any_active else NH_GREY)
-    inf_on = {True: "✅ ON", False: "❌ OFF"}.get(_G.inf_bot_online, "— nije postavljeno")
-    embed.add_field(name="INF bot", value=inf_on, inline=True)
-    embed.add_field(name="Spremanje", value=("💾 Trajno" if STORAGE_DURABLE else "⚠️ Privremeno"), inline=True)
-    embed.add_field(name="\u200b", value="\u200b", inline=True)
-    mins = (_G.START_MINUTE - now.minute) % 60
-    embed.add_field(name="🚛 INF", value=_status_block(_G.event_active, _G.join_button_locked,
-                    len(_G.current_participants), _G.MAX_SLOTS,
-                    f"Start za **{mins} min**\n(:{str(_G.START_MINUTE).zfill(2)})"), inline=True)
-    embed.add_field(name="🎭 RP", value=_status_block(_G.rp_event_active, _G.rp_join_button_locked,
-                    len(_G.rp_current_participants), _G.RP_MAX_SLOTS,
-                    _hours_text(_G.RP_HOURS, _G.RP_START_MINUTE)), inline=True)
-    embed.add_field(name="💼 BIZ", value=_status_block(_G.biz_event_active, _G.biz_join_button_locked,
-                    len(_G.biz_current_participants), _G.BIZ_MAX_SLOTS,
-                    _hours_text(_G.BIZ_HOURS, _G.BIZ_START_MINUTE)), inline=True)
-    embed.set_footer(text=f"Provjereno u {now.strftime('%H:%M')} · detalji: /inf_status /rp_status /biz_status")
-    await interaction.response.send_message(embed=embed, ephemeral=True)
-
-
-_HELP_CATS = {
-    "inf":   ("🚛 INF", lambda n: n.startswith("inf")),
-    "rp":    ("🎭 RP", lambda n: n.startswith("rp_")),
-    "biz":   ("💼 BIZ", lambda n: n.startswith("biz_")),
-    "ban":   ("🚫 Ban / Blacklist", lambda n: "ban" in n or "blacklist" in n),
-    "sfere": ("🔮 Sfere", lambda n: n.startswith("sfere")),
-    "verify": ("🛡️ Verifikacija i role", lambda n: n.startswith(("verification", "rank-", "hc-role", "copy-role"))),
-}
-
-
-async def _send_category_help(interaction: discord.Interaction, key: str):
-    """Objašnjava svaku komandu jedne kategorije (opis + parametri)."""
-    title, match = _HELP_CATS[key]
-    items = []
-    for cmd in sorted(bot.tree.get_commands(), key=lambda c: c.name):
-        if not isinstance(cmd, app_commands.Command) or not match(cmd.name):
-            continue
-        perms = getattr(cmd, "default_permissions", None)
-        admin_only = perms is not None and perms.administrator
-        params = " ".join(f"<{p.name}>" if p.required else f"[{p.name}]" for p in cmd.parameters)
-        desc = (cmd.description or "—").removeprefix("[INF] ")
-        for p in cmd.parameters:
-            if p.description and p.description != "…":
-                desc += f"\n└ `{p.name}` — {p.description}"
-        if admin_only:
-            desc += "\n🔒 *samo admin*"
-        items.append((f"/{cmd.name} {params}".strip()[:256], desc[:1024]))
-    if not items:
-        await interaction.response.send_message("Nema komandi koje možeš koristiti u ovoj kategoriji.", ephemeral=True)
-        return
-    embeds = []
-    pages = (len(items) + 11) // 12
-    for i in range(0, len(items), 12):
-        page = f" ({i // 12 + 1}/{pages})" if pages > 1 else ""
-        e = NHEmbed(title=f"{title} — komande{page}",
-                    description=f"{family_name()} · `<obavezno>` `[opcionalno]`")
-        for n, d in items[i:i + 12]:
-            e.add_field(name=n, value=d, inline=False)
-        embeds.append(e)
-    embeds[-1].set_footer(text="Sve komande: /help · Stanje: /status")
-    await interaction.response.send_message(embed=embeds[0], ephemeral=True)
-    for e in embeds[1:]:
-        await interaction.followup.send(embed=e, ephemeral=True)
-
-
-@bot.tree.command(name="helpinf", description="Objašnjava svaku INF komandu.")
-async def helpcat_inf(interaction: discord.Interaction):
-    await _send_category_help(interaction, "inf")
-
-@bot.tree.command(name="helprp", description="Objašnjava svaku RP komandu.")
-async def helpcat_rp(interaction: discord.Interaction):
-    await _send_category_help(interaction, "rp")
-
-@bot.tree.command(name="helpbiz", description="Objašnjava svaku BIZ komandu.")
-async def helpcat_biz(interaction: discord.Interaction):
-    await _send_category_help(interaction, "biz")
-
-@bot.tree.command(name="helpban", description="Objašnjava komande za ban i blacklist.")
-async def helpcat_ban(interaction: discord.Interaction):
-    await _send_category_help(interaction, "ban")
-
-@bot.tree.command(name="helpsfere", description="Objašnjava svaku Sfere komandu.")
-async def helpcat_sfere(interaction: discord.Interaction):
-    await _send_category_help(interaction, "sfere")
-
-@bot.tree.command(name="helpverify", description="Objašnjava komande za verifikaciju, rankove i role.")
-async def helpcat_verify(interaction: discord.Interaction):
-    await _send_category_help(interaction, "verify")
-
-
-# ==========================================
 # ARHIVA ZADNJIH LISTA (INF / RP / BIZ / Sfere / Bonus)
 # Prije nego se lista očisti ili obriše, sprema se njezina kopija (zadnjih ARCHIVE_KEEP po eventu).
 # Čuva se u istom trajnom spremištu kao ostalo (Postgres ili DATA_DIR) i vraća se komandom /zadnja_lista.
@@ -4957,13 +4813,19 @@ async def _open_bonus_setup(interaction: discord.Interaction):
 async def eventsetup(interaction: discord.Interaction):
     await _open_bonus_setup(interaction)
 
+@bot.tree.command(name="bonussetup", description="Interaktivni setup wizard za bonuse (isto kao /eventsetup).")
+@app_commands.default_permissions(administrator=True)
+async def bonussetup(interaction: discord.Interaction):
+    await _open_bonus_setup(interaction)
+
+
 # ==========================================
 # HELP KOMANDE
 # ==========================================
 def _help_embeds_general():
     e1 = NHEmbed(title=f"{family_name()} — Sve komande (1/2)", color=NH_CREAM)
     e1.add_field(name="🔹 Opće", value=(
-        "`/help` — ova poruka\n`/inf_help` `/helprp` `/helpbiz` `/helpbonus` — detalji po eventu\n"
+        "`/help` — ova poruka\n`/inf_help` `/rp_help` `/biz_help` `/bonushelp` — detalji po eventu\n"
         "`/ping` — latencija bota\n`/evtab` — trenutna tablica bonusa"), inline=False)
     e1.add_field(name="🚛 INF", value=(
         "`/inf_setup` `/inf_force_start` `/inf_force_end` `/inf_reroll` `/inf_winner` `/inf_clearwinner` `/inf_history`\n"
@@ -4990,16 +4852,56 @@ def _help_embeds_general():
         "`/zadnja_lista` — prikaži spremljenu zadnju INF/RP/BIZ/Sfere listu ili tablicu bonusa (zadnjih 5 po eventu)\n"
         "`/bonus_vrati` — vrati tablicu bonusa iz arhive"), inline=False)
     e2.add_field(name="💰 Bonus", value=(
-        "`/eventsetup` `/event` `/bonusadd` `/bonusmin` `/bonusrem` `/event_kraj` `/evtab`\n"
+        "`/bonussetup` `/eventsetup` `/event` `/bonusadd` `/bonusmin` `/bonusrem` `/event_kraj` `/evtab`\n"
         "`/bonus_tablica` `/bonus_dodaj` `/bonus_oduzmi` `/bonus_ukloni`\n"
-        "`/bonus_ispis` `/bonus_reset` `/bonus_kanal` `/bonus_role` `/helpbonus`"), inline=False)
+        "`/bonus_ispis` `/bonus_reset` `/bonus_kanal` `/bonus_role` `/bonushelp`"), inline=False)
     e2.set_footer(text="Većinu komandi mogu koristiti samo admini.")
     return [e1, e2]
 
+@bot.tree.command(name="help", description="Prikazuje popis svih komandi bota.")
+async def help_all(interaction: discord.Interaction):
+    await interaction.response.send_message(embeds=_help_embeds_general(), ephemeral=True)
+
+@bot.tree.command(name="rp_help", description="Prikazuje sve RP komande.")
+@app_commands.default_permissions(administrator=True)
+async def helprp(interaction: discord.Interaction):
+    e = NHEmbed(title=f"{family_name()} — RP Komande", color=NH_CREAM)
+    e.add_field(name="/rp_setup", value="Interaktivni wizard — kanal, vremena, slotovi, sati (max 3x/dan), priority rola, VC lampice.", inline=False)
+    e.add_field(name="/rp_force_start", value="Ručno pokreće RP event odmah.", inline=False)
+    e.add_field(name="/rp_force_end", value="Zaustavlja RP event bez izvlačenja.", inline=False)
+    e.add_field(name="/rp_reroll", value="Bira novog RP pobjednika — lista ostaje ista.", inline=False)
+    e.add_field(name="/rp_winner", value="Ponovo objavljuje zadnjeg RP pobjednika.", inline=False)
+    e.add_field(name="/rp_history", value="Zadnjih 5 RP pobjednika.", inline=False)
+    e.add_field(name="/rp_status", value="Stanje RP eventa.", inline=False)
+    e.add_field(name="/rp_add @korisnik", value="Dodaj korisnika na RP listu dok je event aktivan.", inline=False)
+    e.add_field(name="/rp_kick @korisnik", value="Makni korisnika s RP liste.", inline=False)
+    e.add_field(name="/rp_remind", value="Ručno šalje podsjetnik za RP event.", inline=False)
+    e.add_field(name="/rp_vc_remind", value="Odmah šalje DM svima na RP listi.", inline=False)
+    e.add_field(name="/rp_blokira_inf", value=f"Uključi/isključi: kad je RP sat aktivan, INF se ne pokreće. Trenutno: **{'DA' if _G.RP_BLOCKS_INF else 'NE'}**", inline=False)
+    e.set_footer(text="Sve admin komande vidljive su samo tebi.")
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+@bot.tree.command(name="biz_help", description="Prikazuje sve BIZ komande.")
+@app_commands.default_permissions(administrator=True)
+async def helpbiz(interaction: discord.Interaction):
+    e = NHEmbed(title=f"{family_name()} — BIZ Komande", color=NH_CREAM)
+    e.add_field(name="/biz_setup", value="Interaktivni wizard — kanal, vremena, slotovi, sati (max 2x/dan), priority rola, VC lampice.", inline=False)
+    e.add_field(name="/biz_force_start", value="Ručno pokreće BIZ event odmah.", inline=False)
+    e.add_field(name="/biz_force_end", value="Zaustavlja BIZ event bez izvlačenja.", inline=False)
+    e.add_field(name="/biz_reroll", value="Bira novog BIZ pobjednika — lista ostaje ista.", inline=False)
+    e.add_field(name="/biz_winner", value="Ponovo objavljuje zadnjeg BIZ pobjednika.", inline=False)
+    e.add_field(name="/biz_history", value="Zadnjih 5 BIZ pobjednika.", inline=False)
+    e.add_field(name="/biz_status", value="Stanje BIZ eventa.", inline=False)
+    e.add_field(name="/biz_add @korisnik", value="Dodaj korisnika na BIZ listu dok je event aktivan.", inline=False)
+    e.add_field(name="/biz_kick @korisnik", value="Makni korisnika s BIZ liste.", inline=False)
+    e.add_field(name="/biz_remind", value="Ručno šalje podsjetnik za BIZ event.", inline=False)
+    e.add_field(name="/biz_vc_remind", value="Odmah šalje DM svima na BIZ listi.", inline=False)
+    e.set_footer(text="Sve admin komande vidljive su samo tebi.")
+    await interaction.response.send_message(embed=e, ephemeral=True)
 
 def _bonus_help_embed():
     e = NHEmbed(title=f"{family_name()} — Bonus Komande", color=NH_CREAM)
-    e.add_field(name="/eventsetup", value="Interaktivni wizard — kanal, dan i sat ispisa/reseta, rola za unos, pokreni/zaustavi unos, tablica, reset.", inline=False)
+    e.add_field(name="/bonussetup  ili  /eventsetup", value="Interaktivni wizard — kanal, dan i sat ispisa/reseta, rola za unos, pokreni/zaustavi unos, tablica, reset.", inline=False)
     e.add_field(name="/event  ili  /bonusadd", value="Pokreće unos bonusa u kanalu i dodaje listu. Piši `@korisnik iznos` (npr. `@jakov 10000`) — bot zbraja. Listu možeš poslati u jednoj poruci: `/event` pa u novim redovima `@jakov 10000`, `@leon 1000`...", inline=False)
     e.add_field(name="/bonusmin", value="Oduzima bonus označenima: `@jakov 20000` → jakovu se oduzima 20.000. Radi i lista: `@jakov 20000 @leon 500` (ili poruka `/bonusmin` + novi redovi).", inline=False)
     e.add_field(name="/bonusrem", value="Briše bonuse **svima koje označiš**: `/bonusrem @jakov @leon` → obojica nestaju iz tablice.", inline=False)
@@ -5012,7 +4914,12 @@ def _bonus_help_embed():
     e.set_footer(text="Unos preko poruka: admini + opcionalna bonus rola. Komande /bonusadd, /bonusmin, /bonusrem samo admini.")
     return e
 
-@bot.tree.command(name="helpbonus", description="Prikazuje i objašnjava sve komande za tjedne bonuse.")
+@bot.tree.command(name="bonushelp", description="Prikazuje sve komande za tjedne bonuse.")
+@app_commands.default_permissions(administrator=True)
+async def bonushelp(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=_bonus_help_embed(), ephemeral=True)
+
+@bot.tree.command(name="helpbonus", description="Prikazuje sve komande za tjedne bonuse (isto kao /bonushelp).")
 @app_commands.default_permissions(administrator=True)
 async def helpbonus(interaction: discord.Interaction):
     await interaction.response.send_message(embed=_bonus_help_embed(), ephemeral=True)
