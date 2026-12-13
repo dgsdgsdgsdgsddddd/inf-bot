@@ -3947,6 +3947,137 @@ async def help_command(interaction: discord.Interaction):
 
 
 # ==========================================
+# /help, /status, /helpinf
+# ==========================================
+_HELP_GROUPS = [
+    ("🚛 INF", lambda n: n.startswith("inf") or n == "infostatus"),
+    ("🎭 RP", lambda n: n.startswith("rp_")),
+    ("💼 BIZ", lambda n: n.startswith("biz_")),
+    ("💰 Bonus", lambda n: n.startswith("bonus") or n == "event"),
+    ("🚫 Ban / Blacklist", lambda n: "ban" in n or "blacklist" in n),
+]
+
+
+@bot.tree.command(name="help", description="Prikazuje sve komande bota, grupirane po kategorijama.")
+async def help_all(interaction: discord.Interaction):
+    is_admin = _is_admin(interaction.guild, interaction.user.id)
+    groups = {g: [] for g, _ in _HELP_GROUPS}
+    groups["⚙️ Ostalo"] = []
+    total = 0
+    for cmd in sorted(bot.tree.get_commands(), key=lambda c: c.name):
+        if not isinstance(cmd, app_commands.Command):
+            continue
+        perms = getattr(cmd, "default_permissions", None)
+        if perms is not None and perms.administrator and not is_admin:
+            continue
+        total += 1
+        for g, match in _HELP_GROUPS:
+            if match(cmd.name):
+                groups[g].append(f"`/{cmd.name}`")
+                break
+        else:
+            groups["⚙️ Ostalo"].append(f"`/{cmd.name}`")
+
+    embed = NHEmbed(
+        title=f"📖 {family_name()} — Pomoć",
+        description=(f"Dostupno ti je **{total}** komandi.\n"
+                     "Objašnjenje svake komande: `/helpinf`\n"
+                     "Stanje svih evenata: `/status`\n\u200b"))
+    for g, items in groups.items():
+        if not items:
+            continue
+        for i, chunk in enumerate(_nh_columns([" ".join(items)], per_field_limit=1000) if len(" ".join(items)) <= 1000
+                                  else _nh_columns(items, per_field_limit=1000)):
+            embed.add_field(name=(f"{g} · {len(items)}" if i == 0 else "\u200b"),
+                            value=chunk.replace("\n", " "), inline=False)
+    embed.set_footer(text="Poruka je vidljiva samo tebi")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+def _status_block(active, locked, count, max_slots, next_text):
+    if active:
+        state = "🔴 **Zaključano**" if locked else "🟢 **Otvoreno**"
+        return f"{state}\n**{count}/{max_slots}** mjesta\n`{_nh_bar(count, max_slots, 8)}`"
+    return f"⚪ Neaktivan\n{next_text}"
+
+
+def _hours_text(hours, start):
+    return ", ".join(f"{h:02d}:{str(start).zfill(2)}" for h in sorted(hours)) if hours else "*nije zakazano*"
+
+
+@bot.tree.command(name="status", description="Pregled stanja bota i svih evenata (INF, RP, BIZ).")
+async def status_all(interaction: discord.Interaction):
+    now = datetime.now(TIMEZONE)
+    any_active = _G.event_active or _G.rp_event_active or _G.biz_event_active
+    embed = NHEmbed(title=f"📊 {family_name()} — Status",
+                    description=f"🤖 Bot online · ping **{round(bot.latency * 1000)} ms**",
+                    color=NH_CREAM if any_active else NH_GREY)
+    inf_on = {True: "✅ ON", False: "❌ OFF"}.get(_G.inf_bot_online, "— nije postavljeno")
+    embed.add_field(name="INF bot", value=inf_on, inline=True)
+    embed.add_field(name="Spremanje", value=("💾 Trajno" if STORAGE_DURABLE else "⚠️ Privremeno"), inline=True)
+    embed.add_field(name="\u200b", value="\u200b", inline=True)
+    mins = (_G.START_MINUTE - now.minute) % 60
+    embed.add_field(name="🚛 INF", value=_status_block(_G.event_active, _G.join_button_locked,
+                    len(_G.current_participants), _G.MAX_SLOTS,
+                    f"Start za **{mins} min**\n(:{str(_G.START_MINUTE).zfill(2)})"), inline=True)
+    embed.add_field(name="🎭 RP", value=_status_block(_G.rp_event_active, _G.rp_join_button_locked,
+                    len(_G.rp_current_participants), _G.RP_MAX_SLOTS,
+                    _hours_text(_G.RP_HOURS, _G.RP_START_MINUTE)), inline=True)
+    embed.add_field(name="💼 BIZ", value=_status_block(_G.biz_event_active, _G.biz_join_button_locked,
+                    len(_G.biz_current_participants), _G.BIZ_MAX_SLOTS,
+                    _hours_text(_G.BIZ_HOURS, _G.BIZ_START_MINUTE)), inline=True)
+    embed.set_footer(text=f"Provjereno u {now.strftime('%H:%M')} · detalji: /inf_status /rp_status /biz_status")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="helpinf", description="Objašnjava svaku komandu bota (INF, RP, BIZ, Bonus i ostalo).")
+async def helpinf(interaction: discord.Interaction):
+    is_admin = _is_admin(interaction.guild, interaction.user.id)
+    groups = {g: [] for g, _ in _HELP_GROUPS}
+    groups["⚙️ Ostalo"] = []
+    for cmd in sorted(bot.tree.get_commands(), key=lambda c: c.name):
+        if not isinstance(cmd, app_commands.Command):
+            continue
+        perms = getattr(cmd, "default_permissions", None)
+        admin_only = perms is not None and perms.administrator
+        if admin_only and not is_admin:
+            continue
+        params = " ".join(f"<{p.name}>" if p.required else f"[{p.name}]" for p in cmd.parameters)
+        name = f"/{cmd.name} {params}".strip()
+        desc = (cmd.description or "—").removeprefix("[INF] ")
+        for p in cmd.parameters:
+            if p.description and p.description != "…":
+                desc += f"\n└ `{p.name}` — {p.description}"
+        if admin_only:
+            desc += "\n🔒 *samo admin*"
+        item = (name[:256], desc[:1024])
+        for g, match in _HELP_GROUPS:
+            if match(cmd.name):
+                groups[g].append(item)
+                break
+        else:
+            groups["⚙️ Ostalo"].append(item)
+
+    embeds = []
+    for g, items in groups.items():
+        for start in range(0, len(items), 12):   # 12 polja ≈ ispod 6000 znakova po poruci
+            part = items[start:start + 12]
+            page = f" ({start // 12 + 1}/{(len(items) + 11) // 12})" if len(items) > 12 else ""
+            e = NHEmbed(title=f"{g} — objašnjenje komandi{page}",
+                        description=f"{family_name()} · `<obavezno>` `[opcionalno]`")
+            for n, d in part:
+                e.add_field(name=n, value=d, inline=False)
+            embeds.append(e)
+    if not embeds:
+        await interaction.response.send_message("Nema dostupnih komandi.", ephemeral=True)
+        return
+    embeds[-1].set_footer(text="Kratki popis: /help · Stanje: /status")
+    await interaction.response.send_message(embed=embeds[0], ephemeral=True)
+    for e in embeds[1:]:
+        await interaction.followup.send(embed=e, ephemeral=True)
+
+
+# ==========================================
 # ARHIVA ZADNJIH LISTA (INF / RP / BIZ / Sfere / Bonus)
 # Prije nego se lista očisti ili obriše, sprema se njezina kopija (zadnjih ARCHIVE_KEEP po eventu).
 # Čuva se u istom trajnom spremištu kao ostalo (Postgres ili DATA_DIR) i vraća se komandom /zadnja_lista.
@@ -4858,9 +4989,6 @@ def _help_embeds_general():
     e2.set_footer(text="Većinu komandi mogu koristiti samo admini.")
     return [e1, e2]
 
-@bot.tree.command(name="help", description="Prikazuje popis svih komandi bota.")
-async def help_all(interaction: discord.Interaction):
-    await interaction.response.send_message(embeds=_help_embeds_general(), ephemeral=True)
 
 @bot.tree.command(name="rp_help", description="Prikazuje sve RP komande.")
 @app_commands.default_permissions(administrator=True)
